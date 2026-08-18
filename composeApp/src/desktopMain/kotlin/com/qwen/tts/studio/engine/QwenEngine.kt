@@ -1,6 +1,8 @@
 package com.qwen.tts.studio.engine
 
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
 
@@ -13,6 +15,12 @@ enum class NativeBackendPreference(val id: String, val label: String) {
         fun fromId(id: String?): NativeBackendPreference =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Auto
     }
+}
+
+enum class QwenEngineExecutionMode {
+    Unloaded,
+    Native,
+    CliFallback
 }
 
 /**
@@ -41,6 +49,26 @@ class QwenEngine {
         val success: Boolean,
         val errorMsg: String?,
         val timeMs: Long
+    )
+
+    data class BackendMemory(val freeBytes: Long, val totalBytes: Long)
+
+    /** Fingerprinted native artifact captured for durable batch provenance. */
+    data class NativeRuntimeArtifact(
+        val role: String,
+        val fileName: String,
+        val absolutePath: String,
+        val sizeBytes: Long,
+        val sha256: String
+    )
+
+    /** The loaded JNI distribution and the backend libraries it actually loaded. */
+    data class NativeRuntimeIdentity(
+        val rootPath: String,
+        val nativeLibrary: NativeRuntimeArtifact,
+        val dependencies: List<NativeRuntimeArtifact>,
+        val activeBackendName: String?,
+        val compiledBackendMask: Int
     )
 
     /**
@@ -89,6 +117,35 @@ class QwenEngine {
         val success: Boolean,
         val errorMsg: String? = null
     )
+
+    /**
+     * The engine is reusable for buffered requests only when this is Native.
+     * CLI fallback starts a new process for every request and cannot provide a
+     * one-loaded-session guarantee.
+     */
+    fun executionMode(): QwenEngineExecutionMode = when {
+        nativePtr != 0L -> QwenEngineExecutionMode.Native
+        useCliFallback && loadedModelDir != null -> QwenEngineExecutionMode.CliFallback
+        else -> QwenEngineExecutionMode.Unloaded
+    }
+
+    fun isLoaded(): Boolean = executionMode() != QwenEngineExecutionMode.Unloaded
+
+    fun supportsReusableBufferedSession(): Boolean =
+        executionMode() == QwenEngineExecutionMode.Native
+
+    /** Exact native BPE count for the TTS-formatted prompt, or -1 when unavailable. */
+    fun textTokenCount(text: String): Int =
+        if (nativePtr == 0L) -1 else nativeTextTokenCount(nativePtr, text)
+
+    /** Returns active backend memory when the native build exposes it. */
+    fun backendMemory(): BackendMemory? {
+        if (nativePtr == 0L) return null
+        return runCatching {
+            nativeGetBackendMemory()?.takeIf { it.size >= 2 && it[1] > 0L }
+                ?.let { BackendMemory(it[0].coerceAtLeast(0L), it[1]) }
+        }.getOrNull()
+    }
 
     interface StreamingAudioCallback {
         fun onAudioChunk(
@@ -142,6 +199,8 @@ class QwenEngine {
 
         private var isNativeLoaded = false
         private var nativeLoadError: String? = null
+        private var nativeRoot: File? = null
+        private var loadedNativeArtifactFiles: List<Pair<String, File>> = emptyList()
         private val loadLock = Any()
 
         /**
@@ -191,6 +250,18 @@ class QwenEngine {
         private fun resolveNativeRoot(): File {
             val userDir = File(System.getProperty("user.dir"))
             val candidates = mutableListOf<File>()
+
+            // An explicit JNI path is an intentional runtime override. Put it
+            // before the repository root so a rebuilt/staged DLL cannot be
+            // shadowed by a stale qwen3_tts.dll left in the checkout.
+            val jnaLibPath = System.getProperty("jna.library.path")
+            if (!jnaLibPath.isNullOrBlank()) {
+                jnaLibPath.split(File.pathSeparator)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .mapTo(candidates) { File(it) }
+            }
+
             candidates += userDir
             userDir.parentFile?.let { candidates += it }
             
@@ -200,14 +271,6 @@ class QwenEngine {
             userDir.parentFile?.let { 
                 candidates += File(it, "external/qwen3-tts-cpp/build") 
                 candidates += File(it, "external/build-linux")
-            }
-
-            val jnaLibPath = System.getProperty("jna.library.path")
-            if (!jnaLibPath.isNullOrBlank()) {
-                jnaLibPath.split(File.pathSeparator)
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .mapTo(candidates) { File(it) }
             }
 
             val isWindows = System.getProperty("os.name").lowercase().contains("win")
@@ -221,12 +284,18 @@ class QwenEngine {
                 )
         }
 
-        private fun ensureNativeLoaded() {
+        internal fun ensureNativeLibrary() {
             synchronized(loadLock) {
                 if (isNativeLoaded) return
                 try {
                     val root = resolveNativeRoot()
                     println("[QwenEngine] Root found at: ${root.absolutePath}")
+                    val loadedArtifacts = mutableListOf<Pair<String, File>>()
+
+                    fun loadArtifact(role: String, file: File) {
+                        System.load(file.absolutePath)
+                        loadedArtifacts += role to file
+                    }
 
                     val isWindows = System.getProperty("os.name").lowercase().contains("win")
                     val ext = if (isWindows) ".dll" else ".so"
@@ -256,11 +325,11 @@ class QwenEngine {
                     if (!ggmlBase.exists()) {
                         throw IllegalStateException("Missing required dependency: $ggmlBaseName. Checked ${root.absolutePath} and its ggml/src subdirectory.")
                     }
-                    System.load(ggmlBase.absolutePath)
+                    loadArtifact("ggml-base", ggmlBase)
                     println("[QwenEngine] Loaded dependency from root: ${ggmlBase.name}")
 
                     if (isWindows) {
-                        preloadWindowsCudaRuntime(root)
+                        preloadWindowsCudaRuntime(root).forEach { loadedArtifacts += "cuda-runtime" to it }
                     }
 
                     // Optional backend dependencies (CPU / CUDA).
@@ -275,7 +344,7 @@ class QwenEngine {
                         
                         if (!depFile.exists()) continue
                         try {
-                            System.load(depFile.absolutePath)
+                            loadArtifact("ggml-backend", depFile)
                             println("[QwenEngine] Loaded dependency from root: $depName")
                             backendLoaded = true
                         } catch (e: Throwable) {
@@ -301,16 +370,20 @@ class QwenEngine {
                     if (!ggml.exists()) {
                         throw IllegalStateException("Missing required dependency: $ggmlName. Checked ${root.absolutePath} and its ggml/src subdirectory.")
                     }
-                    System.load(ggml.absolutePath)
+                    loadArtifact("ggml", ggml)
                     println("[QwenEngine] Loaded dependency from root: ${ggml.name}")
 
                     val mainLibName = if (isWindows) "qwen3_tts.dll" else "libqwen3_tts.so"
                     val dll = File(root, mainLibName)
-                    System.load(dll.absolutePath)
+                    loadArtifact("native-library", dll)
                     isNativeLoaded = true
+                    nativeRoot = root.absoluteFile.normalize()
+                    loadedNativeArtifactFiles = loadedArtifacts.toList()
                     nativeLoadError = null
                     println("[QwenEngine] JNI loaded successfully: ${dll.absolutePath}")
                 } catch (e: Throwable) {
+                    nativeRoot = null
+                    loadedNativeArtifactFiles = emptyList()
                     nativeLoadError = e.message?.takeIf { it.isNotBlank() }
                         ?: e::class.simpleName
                         ?: "Unknown native library error"
@@ -320,7 +393,8 @@ class QwenEngine {
             }
         }
 
-        private fun preloadWindowsCudaRuntime(root: File) {
+        private fun preloadWindowsCudaRuntime(root: File): List<File> {
+            val loaded = mutableListOf<File>()
             val cudaRuntimePatterns = listOf(
                 "cudart64_*.dll",
                 "cublas64_*.dll",
@@ -359,12 +433,14 @@ class QwenEngine {
                 if (runtimeDll != null) {
                     try {
                         System.load(runtimeDll.absolutePath)
+                        loaded += runtimeDll
                         println("[QwenEngine] Loaded CUDA runtime: ${runtimeDll.absolutePath}")
                     } catch (e: Throwable) {
                         System.err.println("[QwenEngine] Failed to preload CUDA runtime ${runtimeDll.name}: ${e.message}")
                     }
                 }
             }
+            return loaded
         }
 
         private fun wildcardMatches(pattern: String, value: String): Boolean {
@@ -393,10 +469,12 @@ class QwenEngine {
     private external fun nativeInit(): Long
     private external fun nativeFree(ptr: Long)
     private external fun nativeLoadModels(ptr: Long, modelDir: String, modelName: String?): Boolean
+    private external fun nativeTextTokenCount(ptr: Long, text: String): Int
     private external fun nativeLoadIclPromptEncoder(ptr: Long, modelDir: String, modelName: String?): Boolean
     private external fun nativeSetBackendPreference(preference: Int): Boolean
     private external fun nativeGetCompiledBackendMask(): Int
     private external fun nativeGetActiveBackendName(): String?
+    private external fun nativeGetBackendMemory(): LongArray?
     private external fun nativeSynthesize(
         ptr: Long,
         text: String,
@@ -433,6 +511,43 @@ class QwenEngine {
     private external fun nativeGetLastError(ptr: Long): String?
     private external fun nativeGetModelCapabilities(ptr: Long): NativeCapabilities?
 
+    /** Returns fingerprints for the loaded JNI distribution, or null in CLI/unloaded mode. */
+    fun runtimeIdentity(): NativeRuntimeIdentity? {
+        val snapshot = synchronized(loadLock) {
+            if (!isNativeLoaded || nativeRoot == null || loadedNativeArtifactFiles.isEmpty()) null
+            else nativeRoot!! to loadedNativeArtifactFiles.toList()
+        } ?: return null
+        val artifacts = snapshot.second.mapNotNull { (role, file) -> fingerprintNativeArtifact(role, file) }
+        val nativeLibrary = artifacts.firstOrNull { it.role == "native-library" } ?: return null
+        return NativeRuntimeIdentity(
+            rootPath = snapshot.first.absolutePath,
+            nativeLibrary = nativeLibrary,
+            dependencies = artifacts.filterNot { it.role == "native-library" },
+            activeBackendName = runCatching { nativeGetActiveBackendName() }.getOrNull(),
+            compiledBackendMask = runCatching { nativeGetCompiledBackendMask() }.getOrDefault(BACKEND_CPU)
+        )
+    }
+
+    private fun fingerprintNativeArtifact(role: String, file: File): NativeRuntimeArtifact? {
+        if (!file.isFile) return null
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(1024 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (count > 0) digest.update(buffer, 0, count)
+            }
+        }
+        return NativeRuntimeArtifact(
+            role = role,
+            fileName = file.name,
+            absolutePath = file.absoluteFile.normalize().path,
+            sizeBytes = file.length(),
+            sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+        )
+    }
+
     /**
      * Loads the engine and models from the specified directory.
      *
@@ -467,7 +582,7 @@ class QwenEngine {
         loadedModelName = modelName
         useCliFallback = false
 
-        ensureNativeLoaded()
+        ensureNativeLibrary()
         
         if (!isNativeLoaded) {
             return enableCliFallbackOrFailure(
@@ -538,7 +653,7 @@ class QwenEngine {
         loadedModelName = modelName
         useCliFallback = false
 
-        ensureNativeLoaded()
+        ensureNativeLibrary()
 
         if (!isNativeLoaded) {
             return enableCliFallbackOrFailure(
@@ -614,14 +729,47 @@ class QwenEngine {
         instruction: String? = null,
         speaker: String? = null
     ): FloatArray? {
+        return generateDetailed(
+            text, referenceWav, speakerEmbeddingPath, iclPromptPath,
+            languageId, instruction, speaker
+        )?.takeIf { it.success }?.audio
+    }
+
+    /**
+     * Synthesizes one buffered request using the already loaded engine.
+     * This method never loads or releases an engine, so callers can issue
+     * sequential requests under one explicit native load. The returned
+     * sampleRate is the value reported by native synthesis (or the WAV header
+     * in CLI fallback mode).
+     */
+    fun generateDetailed(
+        text: String,
+        referenceWav: String? = null,
+        speakerEmbeddingPath: String? = null,
+        iclPromptPath: String? = null,
+        languageId: Int = 2050,
+        instruction: String? = null,
+        speaker: String? = null,
+        maxAudioTokens: Int = NativeParams().maxAudioTokens
+    ): NativeResult {
         if (useCliFallback) {
-            return generateViaCli(text, referenceWav, speakerEmbeddingPath, iclPromptPath, languageId, instruction, speaker)
+            val cliResult = generateViaCli(
+                text, referenceWav, speakerEmbeddingPath, iclPromptPath,
+                languageId, instruction, speaker
+            )
+            return if (cliResult != null) {
+                NativeResult(cliResult.audio, cliResult.sampleRate, true, null, 0L)
+            } else {
+                NativeResult(null, 0, false, "CLI fallback synthesis failed.", 0L)
+            }
         }
 
-        if (nativePtr == 0L) return null
+        if (nativePtr == 0L) {
+            return NativeResult(null, 0, false, "Native engine is not loaded.", 0L)
+        }
 
         return try {
-            val params = NativeParams(languageId = languageId, instruction = instruction, speaker = speaker)
+            val params = NativeParams(languageId = languageId, instruction = instruction, speaker = speaker, maxAudioTokens = maxAudioTokens.coerceAtLeast(1))
             val result = try {
                 if (!iclPromptPath.isNullOrBlank()) {
                     nativeSynthesizeWithIclPrompt(nativePtr, text, iclPromptPath, params)
@@ -629,20 +777,17 @@ class QwenEngine {
                     nativeSynthesize(nativePtr, text, referenceWav, speakerEmbeddingPath, params)
                 }
             } catch (e: UnsatisfiedLinkError) {
-                System.err.println("[QwenEngine] ICL prompt synthesis JNI is unavailable. Rebuild qwen3_tts.dll after updating qwen3-tts.cpp: ${e.message}")
-                null
+                val message = "ICL prompt synthesis JNI is unavailable. Rebuild qwen3_tts.dll after updating qwen3-tts.cpp: ${e.message}"
+                System.err.println("[QwenEngine] $message")
+                NativeResult(null, 0, false, message, 0L)
             }
-            if (result != null && result.success) {
-                result.audio
-            } else {
-                if (result != null) {
-                    System.err.println("[QwenEngine] Native synthesis failed: ${result.errorMsg}")
-                }
-                null
+            if (result != null && !result.success) {
+                System.err.println("[QwenEngine] Native synthesis failed: ${result.errorMsg}")
             }
+            result ?: NativeResult(null, 0, false, "Native synthesis returned no result.", 0L)
         } catch (e: Throwable) {
             e.printStackTrace()
-            null
+            NativeResult(null, 0, false, e.message ?: e::class.simpleName, 0L)
         }
     }
 
@@ -654,22 +799,28 @@ class QwenEngine {
         languageId: Int = 2050,
         instruction: String? = null,
         speaker: String? = null,
+        maxAudioTokens: Int = NativeParams().maxAudioTokens,
         options: StreamingOptions = StreamingOptions(),
         onAudioChunk: (NativeAudioChunk) -> Boolean
     ): NativeResult? {
         if (useCliFallback) {
-            val audio = generateViaCli(text, referenceWav, speakerEmbeddingPath, iclPromptPath, languageId, instruction, speaker)
-            return if (audio != null) {
-                NativeResult(audio, 24_000, true, null, 0L)
+            val cliResult = generateViaCli(text, referenceWav, speakerEmbeddingPath, iclPromptPath, languageId, instruction, speaker)
+            return if (cliResult != null) {
+                NativeResult(cliResult.audio, cliResult.sampleRate, true, null, 0L)
             } else {
-                NativeResult(null, 24_000, false, "Streaming is unavailable in CLI fallback mode.", 0L)
+                NativeResult(null, 0, false, "Streaming is unavailable in CLI fallback mode.", 0L)
             }
         }
 
         if (nativePtr == 0L) return null
 
         return try {
-            val params = NativeParams(languageId = languageId, instruction = instruction, speaker = speaker)
+            val params = NativeParams(
+                languageId = languageId,
+                instruction = instruction,
+                speaker = speaker,
+                maxAudioTokens = maxAudioTokens.coerceAtLeast(1)
+            )
             val callback = object : StreamingAudioCallback {
                 override fun onAudioChunk(
                     audio: FloatArray,
@@ -732,7 +883,7 @@ class QwenEngine {
     }
 
     fun compiledBackendMask(): Int {
-        ensureNativeLoaded()
+        ensureNativeLibrary()
         return if (isNativeLoaded) nativeGetCompiledBackendMask() else BACKEND_CPU
     }
 
@@ -850,6 +1001,8 @@ class QwenEngine {
         }
     }
 
+    private data class CliAudioResult(val audio: FloatArray, val sampleRate: Int)
+
     private fun generateViaCli(
         text: String,
         referenceWav: String?,
@@ -858,7 +1011,7 @@ class QwenEngine {
         languageId: Int,
         instruction: String?,
         speaker: String?
-    ): FloatArray? {
+    ): CliAudioResult? {
         val modelDir = loadedModelDir ?: return null
         val root = try { resolveNativeRoot() } catch (e: Exception) { File(".") }
         val cliExe = resolveCliExe(root) ?: return null
@@ -1005,8 +1158,9 @@ class QwenEngine {
         )
     }
 
-    private fun readWavToFloatArray(file: File): FloatArray {
+    private fun readWavToFloatArray(file: File): CliAudioResult {
         AudioSystem.getAudioInputStream(file).use { input ->
+            val sampleRate = input.format.sampleRate.toInt()
             val targetFormat = AudioFormat(
                 AudioFormat.Encoding.PCM_SIGNED,
                 input.format.sampleRate,
@@ -1028,7 +1182,10 @@ class QwenEngine {
                     samples[j++] = (v.toShort() / 32768.0f)
                     i += 2
                 }
-                return if (j == samples.size) samples else samples.copyOf(j)
+                return CliAudioResult(
+                    if (j == samples.size) samples else samples.copyOf(j),
+                    sampleRate
+                )
             }
         }
     }

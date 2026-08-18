@@ -21,6 +21,7 @@ kotlin {
 
     sourceSets {
         val desktopMain = getByName("desktopMain")
+        val desktopTest = getByName("desktopTest")
         val commonTest = getByName("commonTest")
 
         commonMain.dependencies {
@@ -38,6 +39,12 @@ kotlin {
 
         commonTest.dependencies {
             implementation(kotlin("test"))
+        }
+
+        desktopTest.dependencies {
+            implementation(kotlin("test"))
+            implementation(compose.desktop.uiTestJUnit4)
+            implementation(compose.desktop.currentOs)
         }
         
         desktopMain.dependencies {
@@ -65,6 +72,9 @@ compose.desktop {
 
         jvmArgs += "-Xss16m"
         jvmArgs += "-Djna.protected=false"
+        providers.gradleProperty("nativeRuntimeRoot").orNull
+            ?.takeIf { it.isNotBlank() }
+            ?.let { jvmArgs += "-Djna.library.path=$it" }
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
